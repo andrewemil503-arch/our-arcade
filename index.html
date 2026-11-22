@@ -202,6 +202,10 @@ main{width:100%;max-width:480px;margin:0 auto;padding-left:16px;padding-right:16
 @keyframes rpsWord{from{opacity:.15;transform:translateY(8px) scale(.9)}to{opacity:1;transform:none}}
 @keyframes rpsWiggle{25%{transform:rotate(-12deg) scale(1.1)}60%{transform:rotate(9deg) scale(1.1)}}
 </style>
+<style>
+.net{text-align:center;font-size:13px;color:var(--mute);min-height:0;margin:-6px 0 8px}.net:empty{display:none}.net.bad{color:var(--pri);font-weight:700}
+.pd{width:8px;height:8px;border-radius:50%;background:#3ccf91;flex:none}.pd.away{background:#f5b342}.pd.left{background:#a9a0a5}
+</style>
 </head>
 <body>
 <div class="sky" id="sky"></div>
@@ -247,6 +251,7 @@ main{width:100%;max-width:480px;margin:0 auto;padding-left:16px;padding-right:16
       <div class="players" id="players"></div>
       <div class="invite"><div class="lbl">Room code</div><div class="bigcode" id="bigcode"></div></div>
       <div class="status" id="status"></div>
+      <div class="net" id="net"></div>
       <div id="stage"></div>
       <div class="row" style="margin-top:14px;justify-content:center;gap:10px">
         <button class="ghost" id="again">New round</button>
@@ -259,7 +264,10 @@ main{width:100%;max-width:480px;margin:0 auto;padding-left:16px;padding-right:16
 <script>
 /* ===== GAME REGISTRY — add new games here ===== */
 const LINES=[[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
-const OC={key:null,draft:{},written:false,timer:null,ans:null,played:null};
+const OC={key:null,draft:{},timers:[],sawReady:null,cd:null,gs:null,forced:null,auto:null,played:null,syncT:null};
+const OC_GRACE=10; // seconds the other player gets to finish once someone calls Otobis Complete
+function ocStop(){OC.timers.forEach(x=>{clearInterval(x);clearTimeout(x)});OC.timers=[]}
+function ocReset(){ocStop();clearTimeout(OC.syncT);OC.key=null;OC.draft={};OC.sawReady=null;OC.cd=null;OC.gs=null;OC.forced=null;OC.auto=null;OC.played=null}
 const esc=s=>String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const CATS=[["boy","Boy","ولد"],["girl","Girl","بنت"],["plant","Plant","نبات"],["animal","Animal","حيوان"],["thing","Thing","جماد"],["country","Country","بلاد"]];
 const norm=s=>(s||"").trim().toLowerCase().replace(/[\u064B-\u065F\u0670\u0640]/g,"").replace(/[أإآٱ]/g,"ا").replace(/ى/g,"ي").replace(/ة/g,"ه").replace(/\s+/g," ");
@@ -268,105 +276,179 @@ const okLetter=(a,L)=>{const n=norm(a),l=norm(L);return !!n&&(n.startsWith(l)||s
 function ocScore(a0,a1,L){return CATS.map(([k])=>{const x=(a0||{})[k]||"",y=(a1||{})[k]||"",v0=okLetter(x,L),v1=okLetter(y,L);let p0=0,p1=0;
   if(v0&&v1){const same=stripAl(norm(x))===stripAl(norm(y));p0=p1=same?5:10}else if(v0)p0=10;else if(v1)p1=10;
   return{k,x,y,v0,v1,p0,p1}})}
+// Points for one round, computed the same way on every device and inside the advance transaction
+function ocPoints(s){
+  const L=s.letters[s.round],sub=s.sub||{},adj=s.adj||{};
+  const rows=ocScore(sub[0],sub[1],L);
+  const pt=(i,pl)=>{const o=adj[i+"_"+pl];return(o===0||o===5||o===10)?o:rows[i]["p"+pl]};
+  let r0=0,r1=0;rows.forEach((r,i)=>{r0+=pt(i,0);r1+=pt(i,1)});
+  return{rows,pt,r0,r1,L};
+}
 const GAMES={
   oc:{
     name:"Otobis Complete",emoji:"Aa",desc:"Race to fill 6 words that start with the same letter",
+    over:s=>s.phase==="done",
+    rePres:s=>s.phase==="results",
     init(o){o=o||{};const rounds=o.rounds||3,lang=o.lang||"en";
       const pool=(lang==="ar"?"ابتجحخدرزسشصطعغفقكلمنهوي":"ABCDEFGHIJKLMNOPRSTW").split("");
       for(let i=pool.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[pool[i],pool[j]]=[pool[j],pool[i]]}
-      return{opts:{rounds,lang},sid:Math.random().toString(36).slice(2,8),letters:pool.slice(0,rounds),round:0,phase:"play",by:null,scores:[0,0],win:null,adj:null};
+      return{opts:{rounds,lang},sid:Math.random().toString(36).slice(2,8),letters:pool.slice(0,rounds),round:0,phase:"ready",rdy:{0:false,1:false},by:null,sub:{0:null,1:null},scores:[0,0],win:null,adj:{}};
     },
+    // phases: ready (both must tap) -> play (3-2-1 first) -> scoring (other player gets a short grace period) -> results -> next round / done
     render(stage,s,ctx){
-      clearInterval(OC.timer);
-      const L=s.letters[s.round],key=s.sid+"_"+s.round,N=ctx.names;
-      if(OC.key!==key){OC.key=key;OC.draft={};OC.written=false}
+      const N=ctx.names,me=ctx.myIdx,isHost=me===0,L=s.letters[s.round],key=s.sid+"_"+s.round,sub=s.sub||{};
+      if(OC.key!==key){ocStop();OC.key=key;OC.draft={};OC.cd=null;OC.gs=null;OC.forced=null;OC.auto=null}
       const head='<div class="oc-top"><span class="pill">Round '+Math.min(s.round+1,s.opts.rounds)+'/'+s.opts.rounds+'</span><span class="pill">'+esc(N[0])+' '+s.scores[0]+' · '+esc(N[1])+' '+s.scores[1]+'</span></div>';
+      const mk=i=>ctx.db.doc("rooms/"+ctx.code+"/ans/"+key+"_"+i);
       if(s.phase==="done"){
-        stage.dataset.k="";
+        ocStop();stage.dataset.k="";
         const w=s.win==="draw"?"It's a tie! ":esc(N[s.win])+" wins! ";
         stage.innerHTML=head+'<div class="oc-letter" style="font-size:40px">'+w+'</div><div class="oc-scores"><div><b>'+esc(N[0])+'</b><br>'+s.scores[0]+'</div><div><b>'+esc(N[1])+'</b><br>'+s.scores[1]+'</div></div>';
         return;
       }
-      if(s.phase==="play"){
-        if(stage.dataset.k===key+"p")return;
-        stage.dataset.k=key+"p";
-        stage.innerHTML=head+'<div class="oc-letter">'+esc(L)+'</div>';
-        const f=document.createElement("div");
-        CATS.forEach(([k,en,ar])=>{
+      // ---- everyone must tap "ready" before the letter is shown ----
+      if(s.phase==="ready"){
+        const rd=s.rdy||{},pk=key+"r"+(rd[0]?1:0)+(rd[1]?1:0);
+        if(stage.dataset.k===pk)return;
+        ocStop();stage.dataset.k=pk;OC.sawReady=key;
+        const chip=i=>'<span class="pill">'+esc(N[i])+(rd[i]?" ✓":" …")+'</span>';
+        stage.innerHTML=head+'<div class="oc-letter" style="font-size:40px">Round '+(s.round+1)+'</div><p class="sub" style="text-align:center">The letter appears for both of you at the same time.</p><div class="oc-top" style="justify-content:center;margin:10px 0">'+chip(0)+chip(1)+'</div>';
+        if(rd[me]){const w=document.createElement("p");w.className="status";w.textContent="Waiting for "+(N[1-me]||"your partner")+" to get ready…";stage.appendChild(w)}
+        else{const b=document.createElement("button");b.style.width="100%";b.textContent="I'm ready!";
+          b.onclick=()=>{b.disabled=true;ocReady(ctx.ref,s.sid,s.round,me).catch(()=>{b.disabled=false;ctx.fail()})};stage.appendChild(b)}
+        return;
+      }
+      const queueSync=()=>{clearTimeout(OC.syncT);OC.syncT=setTimeout(()=>{mk(me).set({a:{...OC.draft}}).catch(()=>{})},700)};
+      // the six inputs (drafts are synced to the server so nothing is lost if a tab sleeps)
+      const buildFields=()=>{
+        const f=document.createElement("div"),ins=[];
+        CATS.forEach(([k,en,ar],idx)=>{
           const w=document.createElement("div");w.className="ocf";
           w.innerHTML='<span class="l"><span>'+en+'</span><span>'+ar+'</span></span>';
           const i=document.createElement("input");i.dir="auto";i.maxLength=30;i.autocomplete="off";i.placeholder=L+"…";i.value=OC.draft[k]||"";
-          i.oninput=()=>{OC.draft[k]=i.value};w.appendChild(i);f.appendChild(w);
+          i.oninput=()=>{OC.draft[k]=i.value;queueSync()};
+          i.onkeydown=e=>{if(e.key==="Enter"){e.preventDefault();const nx=ins[idx+1];if(nx)nx.focus();else i.blur()}};
+          ins.push(i);w.appendChild(i);f.appendChild(w);
         });
-        stage.appendChild(f);
+        if(!Object.keys(OC.draft).length)mk(me).get().then(x=>{if(x.exists&&!Object.keys(OC.draft).length){OC.draft={...(x.data().a||{})};CATS.forEach(([k],n)=>{if(!ins[n].value)ins[n].value=OC.draft[k]||""})}}).catch(()=>{});
+        return f;
+      };
+      const submit=(call,btn)=>{
+        if(btn)btn.disabled=true;
+        clearTimeout(OC.syncT);
+        return ocSubmit(ctx.ref,s.sid,s.round,me,{...OC.draft},call).then(()=>true).catch(()=>{if(btn)btn.disabled=false;ctx.fail();return false});
+      };
+      // ---- play ----
+      if(s.phase==="play"){
+        if(!OC.cd||OC.cd.key!==key){
+          OC.cd={key,n:3,done:OC.sawReady!==key};   // only count down if we watched the round become ready
+          if(!OC.cd.done){
+            const iv=setInterval(()=>{
+              if(!OC.cd||OC.cd.key!==key){clearInterval(iv);return}
+              OC.cd.n--;
+              if(OC.cd.n<=0){OC.cd.done=true;clearInterval(iv);SFX.play("turn")}else SFX.play("tap");
+              stage.dataset.k="";ctx.repaint();
+            },800);
+            OC.timers.push(iv);
+          }
+        }
+        if(!OC.cd.done){
+          const pk=key+"c"+OC.cd.n;if(stage.dataset.k===pk)return;stage.dataset.k=pk;
+          stage.innerHTML=head+'<div class="oc-letter" style="font-size:96px">'+OC.cd.n+'</div><p class="sub" style="text-align:center">Get set…</p>';
+          return;
+        }
+        const pk=key+"p";if(stage.dataset.k===pk)return;stage.dataset.k=pk;
+        stage.innerHTML=head+'<div class="oc-letter">'+esc(L)+'</div>';
+        stage.appendChild(buildFields());
         const er=document.createElement("p");er.className="err";stage.appendChild(er);
-        const b=document.createElement("button");b.style.width="100%";b.textContent=" Otobis Complete!";
-        b.onclick=()=>{if(CATS.some(([k])=>!(OC.draft[k]||"").trim())){er.textContent="Fill all 6 sections first ";return}ctx.move({...s,phase:"scoring",by:ctx.myIdx})};
+        const b=document.createElement("button");b.style.width="100%";b.textContent="Otobis Complete!";
+        b.onclick=()=>{if(CATS.some(([k])=>!(OC.draft[k]||"").trim())){er.textContent="Fill all 6 sections first";return}er.textContent="";submit(true,b)};
         stage.appendChild(b);return;
       }
-      // scoring phase
-      stage.dataset.k="";
-      const isHost=ctx.myIdx===0;
-      const mk=i=>ctx.db.doc("rooms/"+ctx.code+"/ans/"+s.sid+"_"+s.round+"_"+i);
-      if(!OC.written){OC.written=true;mk(ctx.myIdx).set({a:{...OC.draft}}).catch(()=>{OC.written=false})}
-      const adj=s.adj||{};
-      const results=(a0,a1)=>{
-        if(OC.played!==key){OC.played=key;SFX.play("reveal")}
-        const rows=ocScore(a0,a1,L);
-        // final points per cell: the creator's override if there is one, otherwise the automatic score
-        const pt=(i,pl)=>{const o=adj[i+"_"+pl];return(o===0||o===5||o===10)?o:rows[i]["p"+pl]};
-        const r0=rows.reduce((t,r,i)=>t+pt(i,0),0),r1=rows.reduce((t,r,i)=>t+pt(i,1),0);
-        const cell=(r,i,pl)=>{const x=pl?r.y:r.x,v=pl?r.v1:r.v0,p=pt(i,pl);
-          const pts=isHost&&x?'<select class="adj" data-k="'+i+'_'+pl+'" aria-label="Points">'+[10,5,0].map(n=>'<option value="'+n+'"'+(n===p?" selected":"")+'>+'+n+'</option>').join("")+'</select>':'<span class="pts">+'+p+'</span>';
-          return '<td><span class="'+(x&&!v?"bad":"")+'">'+(x?esc(x):"—")+'</span> '+pts+'</td>'};
-        stage.innerHTML=head+'<div class="oc-letter" style="font-size:48px">'+esc(L)+'</div><table class="oct"><tr><th></th><th>'+esc(N[0])+'</th><th>'+esc(N[1])+'</th></tr>'+
-          rows.map((r,i)=>'<tr><td>'+CATS[i][1]+'</td>'+cell(r,i,0)+cell(r,i,1)+'</tr>').join("")+
-          '<tr><td><b>Round</b></td><td class="pts">'+r0+'</td><td class="pts">'+r1+'</td></tr></table><p class="sub" style="font-size:12px;margin:8px 0 0">'+
-          (isHost?'You\'re the game creator: set each answer to 10, 5 or 0 points.':esc(N[0])+' (game creator) can adjust the points.')+' Default: same answer = 5 · different = 10 · only you = 10 · must start with the letter</p>';
-        stage.querySelectorAll("select.adj").forEach(sel=>{sel.onchange=()=>{ctx.move({...s,adj:{...adj,[sel.dataset.k]:parseInt(sel.value,10)}})}});
-        const last=s.round+1>=s.opts.rounds;
-        if(isHost){
-          const nb=document.createElement("button");nb.style.cssText="width:100%;margin-top:14px";nb.textContent=last?"See final result ":"Next round →";
-          nb.onclick=()=>{const t=[s.scores[0]+r0,s.scores[1]+r1];ctx.move(last?{...s,scores:t,phase:"done",win:t[0]===t[1]?"draw":t[0]>t[1]?0:1,adj:null}:{...s,scores:t,round:s.round+1,phase:"play",by:null,adj:null})};
-          stage.appendChild(nb);
-        }else{
-          const w=document.createElement("p");w.className="status";w.style.marginTop="14px";w.textContent="Waiting for "+(N[0]||"the game creator")+" to continue…";stage.appendChild(w);
+      // ---- scoring: somebody called it; the other player gets a short grace period to finish ----
+      if(s.phase==="scoring"){
+        const mineIn=sub[me]!=null,caller=s.by,calledBy=N[caller]||"Someone";
+        if(!OC.gs||OC.gs.key!==key)OC.gs={key,at:Date.now()};
+        const pk=key+"s"+(mineIn?1:0);
+        if(stage.dataset.k===pk)return;
+        ocStop();stage.dataset.k=pk;
+        const left=()=>Math.max(0,OC_GRACE-Math.floor((Date.now()-OC.gs.at)/1000));
+        if(!mineIn){
+          stage.innerHTML=head+'<p class="status">'+esc(calledBy)+' called Otobis Complete!<br>Finish your words — <b id="ocleft" class="pts"></b></p><div class="oc-letter" style="font-size:48px">'+esc(L)+'</div>';
+          stage.appendChild(buildFields());
+          const b=document.createElement("button");b.style.cssText="width:100%;margin-top:10px";b.textContent="Submit now";b.onclick=()=>submit(false,b);stage.appendChild(b);
+          const tick=()=>{const e=$("ocleft");if(e)e.textContent=left()+"s left";
+            if(left()<=0&&OC.auto!==key){OC.auto=key;submit(false,b).then(ok=>{if(!ok)OC.auto=null})}};
+          tick();OC.timers.push(setInterval(tick,500));
+          return;
         }
-      };
-      if(OC.ans&&OC.ans.key===key){results(OC.ans.a0,OC.ans.a1);return}
-      stage.innerHTML=head+'<p class="status"> '+esc(N[s.by]||"Someone")+' called Otobis Complete!<br>Counting points…</p>';
-      const poll=async()=>{try{const[x,y]=await Promise.all([mk(0).get(),mk(1).get()]);if(x.exists&&y.exists){clearInterval(OC.timer);OC.ans={key,a0:x.data().a,a1:y.data().a};results(OC.ans.a0,OC.ans.a1)}}catch(e){}};
-      poll();OC.timer=setInterval(poll,900);
+        stage.innerHTML=head+'<p class="status">'+(caller===me?"You called Otobis Complete!":esc(calledBy)+" called Otobis Complete!")+'<br>Waiting for '+esc(N[1-me]||"your partner")+' to finish… <b id="ocleft" class="pts"></b></p>';
+        const tick=()=>{
+          const e=$("ocleft"),l=left();if(e)e.textContent=l>0?l+"s":"";
+          // the other player never answered (asleep / offline): use their last synced words so nobody waits forever
+          if(Date.now()-OC.gs.at>(OC_GRACE+5)*1000&&OC.forced!==key){
+            OC.forced=key;
+            mk(1-me).get().then(x=>ocSubmit(ctx.ref,s.sid,s.round,1-me,x.exists?(x.data().a||{}):{},false)).catch(()=>{OC.forced=null});
+          }
+        };
+        tick();OC.timers.push(setInterval(tick,500));
+        return;
+      }
+      // ---- results ----
+      ocStop();stage.dataset.k="";
+      const P=ocPoints(s),rows=P.rows;
+      if(OC.played!==key){OC.played=key;SFX.play("reveal")}
+      const cell=(r,i,pl)=>{const x=pl?r.y:r.x,v=pl?r.v1:r.v0,p=P.pt(i,pl);
+        const pts=isHost&&x?'<select class="adj" data-k="'+i+'_'+pl+'" aria-label="Points">'+[10,5,0].map(n=>'<option value="'+n+'"'+(n===p?" selected":"")+'>+'+n+'</option>').join("")+'</select>':'<span class="pts">+'+p+'</span>';
+        return '<td><span class="'+(x&&!v?"bad":"")+'">'+(x?esc(x):"—")+'</span> '+pts+'</td>'};
+      stage.innerHTML=head+'<div class="oc-letter" style="font-size:48px">'+esc(L)+'</div><table class="oct"><tr><th></th><th>'+esc(N[0])+'</th><th>'+esc(N[1])+'</th></tr>'+
+        rows.map((r,i)=>'<tr><td>'+CATS[i][1]+'</td>'+cell(r,i,0)+cell(r,i,1)+'</tr>').join("")+
+        '<tr><td><b>Round</b></td><td class="pts">'+P.r0+'</td><td class="pts">'+P.r1+'</td></tr></table><p class="sub" style="font-size:12px;margin:8px 0 0">'+
+        (isHost?'You\'re the game creator: set each answer to 10, 5 or 0 points.':esc(N[0])+' (game creator) can adjust the points.')+' Default: same answer = 5 · different = 10 · only you = 10 · must start with the letter</p>';
+      stage.querySelectorAll("select.adj").forEach(sel=>{sel.onchange=()=>{ocAdjust(ctx.ref,s.sid,s.round,sel.dataset.k,parseInt(sel.value,10)).catch(()=>ctx.fail())}});
+      const last=s.round+1>=s.opts.rounds,hostAway=!isHost&&ctx.pstate(0)!=="online";
+      if(isHost||hostAway){
+        const nb=document.createElement("button");nb.style.cssText="width:100%;margin-top:14px";nb.textContent=last?"See final result":"Next round →";
+        nb.onclick=()=>{nb.disabled=true;ocAdvance(ctx.ref,s.sid,s.round).catch(()=>{nb.disabled=false;ctx.fail()})};
+        stage.appendChild(nb);
+        if(hostAway){const w=document.createElement("p");w.className="sub";w.style.cssText="font-size:12px;text-align:center";w.textContent=(N[0]||"The game creator")+" seems to be away — you can continue.";stage.appendChild(w)}
+      }else{
+        const w=document.createElement("p");w.className="status";w.style.marginTop="14px";w.textContent="Waiting for "+(N[0]||"the game creator")+" to continue…";stage.appendChild(w);
+      }
     },
     status(s,ctx){
+      const o=ctx.names[1-ctx.myIdx]||"partner";
       if(s.phase==="done")return s.win==="draw"?"It's a tie! ":s.win===ctx.myIdx?"You won! ":ctx.names[s.win]+" won!";
+      if(s.phase==="ready")return (s.rdy&&s.rdy[ctx.myIdx])?"Waiting for "+o+" to get ready…":"Tap ready when you're set";
       if(s.phase==="scoring")return "Otobis Complete! ";
+      if(s.phase==="results")return "Round results";
       return "Fill all 6 — go go go!";
     }
   },
   ul:{
     name:"Upper / Lower",turnBased:true,emoji:"1↕9",desc:"Guess each other's secret number (1–99)",
-    init(){return{sid:Math.random().toString(36).slice(2,8),phase:"pick",turn:0,hist:[],win:null}},
+    over:s=>s.phase==="done",
+    init(){return{sid:Math.random().toString(36).slice(2,8),phase:"pick",turn:0,hist:[],win:null,lk:{0:false,1:false}}},
     render(stage,s,ctx){
       if(s.phase==="pick"&&stage.dataset.k===s.sid+"pick")return;
-      clearInterval(UL.timer);
       const N=ctx.names,me=ctx.myIdx,other=1-me;
       const mkInput=()=>{const i=document.createElement("input");i.type="number";i.inputMode="numeric";i.min=1;i.max=99;i.placeholder="1–99";i.className="ulin";return i};
       const parse=i=>{const n=parseInt(i.value,10);return n>=1&&n<=99?n:null};
       if(s.phase==="pick"){
-        stage.dataset.k=s.sid+"pick";
+        const pk=s.sid+"pick";
+        stage.dataset.k=pk;
         stage.innerHTML='<p class="status">Pick your secret number (1–99) </p>';
         const box=document.createElement("div");stage.appendChild(box);
         const inp=mkInput(),err=document.createElement("p");err.className="err";
-        const btn=document.createElement("button");btn.style.width="100%";btn.textContent="Lock it in ";
+        const btn=document.createElement("button");btn.style.width="100%";btn.textContent="Lock it in";
+        const doLock=()=>ctx.lock(s.sid).catch(()=>{if(stage.dataset.k===pk)setTimeout(doLock,3000)});
         const locked=n=>{box.innerHTML='<div class="oc-letter">'+n+'</div><p class="sub">Locked in. Waiting for '+esc(N[other]||"your partner")+'…</p>'};
         btn.onclick=async()=>{const n=parse(inp);if(n===null){err.textContent="Pick a whole number from 1 to 99";return}
-          btn.disabled=true;try{await ulDoc(ctx,s,me).set({n});locked(n)}catch(e){err.textContent="Couldn't save, try again";btn.disabled=false}};
+          btn.disabled=true;
+          try{await ulDoc(ctx,s,me).set({n})}catch(e){err.textContent="Couldn't save, try again";btn.disabled=false;return}
+          locked(n);doLock()};
         box.append(inp,err,btn);
-        ulDoc(ctx,s,me).get().then(x=>{if(x.exists)locked(x.data().n)}).catch(()=>{});
-        const poll=async()=>{try{const[a,b]=await Promise.all([ulDoc(ctx,s,0).get(),ulDoc(ctx,s,1).get()]);
-          if(a.exists&&b.exists){clearInterval(UL.timer);if(me===0)ctx.move({...s,phase:"play"})}}catch(e){}};
-        UL.timer=setInterval(poll,1000);
+        ulDoc(ctx,s,me).get().then(x=>{if(x.exists&&stage.dataset.k===pk){locked(x.data().n);doLock()}}).catch(()=>{});
         return;
       }
       stage.dataset.k="";
@@ -381,11 +463,11 @@ const GAMES={
       const act=document.createElement("div");stage.appendChild(act);
       if(s.turn===me){
         const inp=mkInput(),err=document.createElement("p");err.className="err";
-        const btn=document.createElement("button");btn.style.width="100%";btn.textContent="Guess ";
+        const btn=document.createElement("button");btn.style.width="100%";btn.textContent="Guess";
         btn.onclick=async()=>{const g=parse(inp);if(g===null){err.textContent="Guess a whole number from 1 to 99";return}
           btn.disabled=true;
-          try{const x=await ulDoc(ctx,s,other).get();const sec=x.data().n;const win=g===sec;
-            ctx.move({...s,hist:[...s.hist,{p:me,g,h:win?"Correct":g<sec?"Higher":"Lower"}],turn:win?me:other,win:win?me:null,phase:win?"done":"play"})}
+          try{const x=await ulDoc(ctx,s,other).get();if(!x.exists)throw new Error("no secret");const sec=x.data().n;const win=g===sec;
+            await ctx.move({...s,hist:[...s.hist,{p:me,g,h:win?"Correct":g<sec?"Higher":"Lower"}],turn:win?me:other,win:win?me:null,phase:win?"done":"play"},s)}
           catch(e){err.textContent="Couldn't check that guess, try again";btn.disabled=false}};
         act.append(inp,err,btn);
       }else act.innerHTML='<p class="status">Waiting for '+esc(N[s.turn]||"your partner")+' to guess…</p>';
@@ -399,28 +481,29 @@ const GAMES={
   },
   wc:{
     name:"Word Chain",turnBased:true,emoji:"a→b",desc:"Crack your partner's secret chain of linked words",
-    init(o){return{opts:{words:Math.min(9,Math.max(5,(o&&o.words)||9))},sid:Math.random().toString(36).slice(2,8),phase:"pick",turn:0,prog:[{c:1,k:1},{c:1,k:1}],last:null,win:null}},
+    over:s=>s.phase==="done",
+    init(o){return{opts:{words:Math.min(9,Math.max(5,(o&&o.words)||9))},sid:Math.random().toString(36).slice(2,8),phase:"pick",turn:0,prog:[{c:1,k:1},{c:1,k:1}],last:null,win:null,lk:{0:false,1:false}}},
     render(stage,s,ctx){
       if(s.phase==="pick"&&stage.dataset.k===s.sid+"wpick")return;
-      clearInterval(WC.timer);
       const N=ctx.names,me=ctx.myIdx,other=1-me,P=s.prog,c=P[me].c,k=P[me].k,WN=(s.opts&&s.opts.words)||9;
       const row=(w,i,cls)=>'<div class="wc '+cls+'"><span>'+(i+1)+'</span>'+esc(w)+'</div>';
       if(s.phase==="pick"){
-        stage.dataset.k=s.sid+"wpick";
+        const pk=s.sid+"wpick";
+        stage.dataset.k=pk;
         stage.innerHTML='<p class="status">Write your '+WN+' secret words </p><p class="sub" style="font-size:13px;margin:0 0 8px">Each word should link to the next, like street → food → truck → stop. Your partner only sees word 1.</p>';
         const box=document.createElement("div");box.className="wpick";stage.appendChild(box);
         const ins=[];for(let i=0;i<WN;i++){const e=document.createElement("input");e.placeholder="Word "+(i+1);e.maxLength=20;e.autocomplete="off";e.dir="auto";ins.push(e);box.appendChild(e)}
         const err=document.createElement("p");err.className="err";
-        const btn=document.createElement("button");btn.style.cssText="width:100%;margin-top:6px";btn.textContent="Lock it in ";
+        const btn=document.createElement("button");btn.style.cssText="width:100%;margin-top:6px";btn.textContent="Lock it in";
+        const doLock=()=>ctx.lock(s.sid).catch(()=>{if(stage.dataset.k===pk)setTimeout(doLock,3000)});
         const locked=w=>{box.innerHTML='<p class="sub">Locked in  Waiting for '+esc(N[other]||"your partner")+'…</p>'+w.map((x,i)=>row(x,i,"on")).join("")};
         btn.onclick=async()=>{const ws=ins.map(i=>i.value.trim());
           if(ws.some(w=>!/^\S{2,20}$/.test(w))){err.textContent="Every word needs 2–20 letters, one word each, no spaces";return}
-          btn.disabled=true;try{await chnDoc(ctx,s,me).set({w:ws});locked(ws)}catch(e){err.textContent="Couldn't save, try again";btn.disabled=false}};
+          btn.disabled=true;
+          try{await chnDoc(ctx,s,me).set({w:ws})}catch(e){err.textContent="Couldn't save, try again";btn.disabled=false;return}
+          locked(ws);doLock()};
         box.append(err,btn);
-        chnDoc(ctx,s,me).get().then(x=>{if(x.exists)locked(x.data().w)}).catch(()=>{});
-        const poll=async()=>{try{const[a,b]=await Promise.all([chnDoc(ctx,s,0).get(),chnDoc(ctx,s,1).get()]);
-          if(a.exists&&b.exists){clearInterval(WC.timer);if(me===0)ctx.move({...s,phase:"play"})}}catch(e){}};
-        WC.timer=setInterval(poll,1000);
+        chnDoc(ctx,s,me).get().then(x=>{if(x.exists&&stage.dataset.k===pk){locked(x.data().w);doLock()}}).catch(()=>{});
         return;
       }
       stage.dataset.k="";
@@ -431,15 +514,15 @@ const GAMES={
       }
       const getW=async()=>{if(WC.sid!==s.sid||!WC.w){const x=await chnDoc(ctx,s,other).get();WC.w=x.data().w;WC.sid=s.sid}return WC.w};
       stage.innerHTML='<div class="oc-top"><span class="pill">You: word '+(c+1)+'/'+WN+'</span><span class="pill">'+esc(N[other])+': word '+(P[other].c+1)+'/'+WN+'</span></div><div id="wcl" style="margin:10px 0"></div>';
-      getW().then(W=>{$("wcl").innerHTML=W.map((w,i)=>i<c?row(w,i,"on"):i===c?row(w.slice(0,k)+"…",i,"cur"):row(w[0]+"…",i,"")).join("")}).catch(()=>{});
+      getW().then(W=>{const e=$("wcl");if(e)e.innerHTML=W.map((w,i)=>i<c?row(w,i,"on"):i===c?row(w.slice(0,k)+"…",i,"cur"):row(w[0]+"…",i,"")).join("")}).catch(()=>{});
       if(s.last){const L=s.last,who=L.p===me?"You":esc(N[L.p]);
         const m=document.createElement("p");m.className="sub";m.innerHTML=L.t==="hint"?who+" asked for a letter ":who+' guessed “'+esc(L.g)+'” '+(L.ok?"— correct":"— not it");stage.appendChild(m)}
       const act=document.createElement("div");stage.appendChild(act);
       if(s.turn!==me){act.innerHTML='<p class="status">Waiting for '+esc(N[s.turn]||"your partner")+'…</p>';return}
       const inp=document.createElement("input");inp.dir="auto";inp.autocomplete="off";inp.placeholder="Your guess for word "+(c+1);inp.className="ulin";inp.style.fontSize="20px";
       const err=document.createElement("p");err.className="err";
-      const bg=document.createElement("button");bg.style.width="100%";bg.textContent="Guess ";
-      const bh=document.createElement("button");bh.className="ghost";bh.style.cssText="width:100%;margin-top:8px";bh.textContent="Reveal an extra letter ";
+      const bg=document.createElement("button");bg.style.width="100%";bg.textContent="Guess";
+      const bh=document.createElement("button");bh.className="ghost";bh.style.cssText="width:100%;margin-top:8px";bh.textContent="Reveal an extra letter";
       const go=async kind=>{
         const g=inp.value.trim();if(kind==="guess"&&!g){err.textContent="Type your guess first";return}
         bg.disabled=bh.disabled=true;
@@ -448,10 +531,11 @@ const GAMES={
           else{last={p:me,t:"hint"};np=k+1>=W[c].length?{c:c+1,k:1}:{c,k:k+1}}
           if(np.c>=W.length)win=me;
           const prog=P.slice();prog[me]=np;
-          ctx.move({...s,prog,last,turn:(kind==="guess"&&last.ok)?me:other,win,phase:win===null?"play":"done"});
+          await ctx.move({...s,prog,last,turn:(kind==="guess"&&last.ok)?me:other,win,phase:win===null?"play":"done"},s);
         }catch(e){err.textContent="Something went wrong, try again";bg.disabled=bh.disabled=false}
       };
       bg.onclick=()=>go("guess");bh.onclick=()=>go("hint");
+      inp.onkeydown=e=>{if(e.key==="Enter"){e.preventDefault();go("guess")}};
       act.append(inp,err,bg,bh);
     },
     status(s,ctx){
@@ -462,20 +546,21 @@ const GAMES={
   },
   ttt:{
     name:"Tic-Tac-Toe",turnBased:true,emoji:"#",desc:"The classic. Three in a row wins",
-    init:()=>({b:Array(9).fill(""),turn:0,win:null,line:null}),
-    // render(stage, state, ctx) ; ctx={myIdx, names, move(newState)}
+    over:s=>s.win!=null,
+    init:()=>({sid:Math.random().toString(36).slice(2,8),b:Array(9).fill(""),turn:0,win:null,line:null}),
+    // render(stage, state, ctx) ; ctx={myIdx, names, move(newState, fromState)}
     render(stage,s,ctx){
       stage.innerHTML="";
       const board=document.createElement("div");board.className="board";
       s.b.forEach((v,i)=>{
         const c=document.createElement("button");c.className="cell "+v+(s.line&&s.line.includes(i)?" W":"");c.textContent=v==="X"?"♥":v==="O"?"✦":"";
         c.onclick=()=>{
-          if(s.win||v||s.turn!==ctx.myIdx)return;
+          if(s.win!=null||v||s.turn!==ctx.myIdx)return;
           const b=s.b.slice();b[i]=ctx.myIdx===0?"X":"O";
           let win=null,line=null;
           for(const L of LINES){if(b[L[0]]&&b[L[0]]===b[L[1]]&&b[L[0]]===b[L[2]]){win=ctx.myIdx;line=L;}}
-          if(!win&&win!==0&&b.every(x=>x))win="draw";
-          ctx.move({b,turn:1-s.turn,win,line});
+          if(win===null&&b.every(x=>x))win="draw";
+          ctx.move({sid:s.sid,b,turn:1-s.turn,win,line},s).catch(()=>{});
         };
         board.appendChild(c);
       });
@@ -483,11 +568,12 @@ const GAMES={
     },
     status(s,ctx){
       if(s.win==="draw")return "It's a draw ";
-      if(s.win!==null)return s.win===ctx.myIdx?"You won! ":ctx.names[s.win]+" won!";
+      if(s.win!=null)return s.win===ctx.myIdx?"You won! ":ctx.names[s.win]+" won!";
       return s.turn===ctx.myIdx?"Your turn ("+(ctx.myIdx===0?"♥":"✦")+")":"Waiting for "+(ctx.names[s.turn]||"partner")+"…";
     }
   }
 };
+
 
 /* ===== App ===== */
 
@@ -521,30 +607,50 @@ Object.entries(GAMES).forEach(([id,g])=>{
 })();
 
 function show(inRoom){$("lobby").classList.toggle("hide",inRoom);$("room").classList.toggle("hide",!inRoom);if(!inRoom)view("v-home")}
-
-let mode="join";
-$("go").onclick=async()=>{
-  const name=$("name").value.trim()||"Player",code=mode==="create"?Math.random().toString(36).slice(2,7).toUpperCase().replace(/[^A-Z0-9]/g,"X"):$("code").value.trim().toUpperCase().replace(/[^A-Z0-9]/g,"");
+/* ===== Create / join (atomic, so two people can never grab the same seat or room code) ===== */
+let busy=false;
+const CODE_ABC="ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const newCode=()=>Array.from({length:5},()=>CODE_ABC[Math.floor(Math.random()*CODE_ABC.length)]).join("");
+async function enterRoom(createMode){
+  if(busy)return;
+  const name=($("name").value.trim()||"Player").slice(0,20);
+  let code=createMode?newCode():$("code").value.trim().toUpperCase().replace(/[^A-Z0-9]/g,"");
   if(!code){$("err").textContent="Enter a room code.";return}
   if(!db||!uid){$("err").textContent="Can't connect to the game server. Refresh and try again.";return}
-  store.set("arcade-name",name);$("go").disabled=true;$("err").textContent="";
+  busy=true;$("go").disabled=$("mk").disabled=true;$("err").textContent="";store.set("arcade-name",name);
   try{
-    const ref=db.doc("rooms/"+code);const snap=await ref.get();
-    if(!snap.exists){
-      if(mode==="join"){$("err").textContent="Room not found. Check the code and try again.";$("go").disabled=false;return}
-      await ref.set({game:selGame,players:[{id:uid,name}],state:GAMES[selGame].init(opts),...(GAMES[selGame].turnBased?{rps:RPS0()}:{})});
-    }else{
-      const d=snap.data();
-      const i=d.players.findIndex(p=>p.id===uid);
-      if(i<0){
-        if(d.players.length>=2){$("err").textContent="That room is full.";$("go").disabled=false;return}
-        await ref.update({players:[...d.players,{id:uid,name}]});
-      }
+    let res="";
+    for(let tries=0;tries<6;tries++){
+      const ref=db.doc("rooms/"+code);
+      res=await db.runTransaction(async tx=>{
+        const snap=await tx.get(ref);
+        if(!snap.exists){
+          if(!createMode)return "none";
+          tx.set(ref,{game:selGame,players:[{id:uid,name}],state:GAMES[selGame].init(opts),pres:{0:Date.now()},...(GAMES[selGame].turnBased?{rps:RPS0()}:{})});
+          return "ok";
+        }
+        if(createMode)return "taken";
+        const d=snap.data(),i=d.players.findIndex(p=>p.id===uid);
+        if(i<0){
+          if(d.players.length>=2)return "full";
+          tx.update(ref,{players:[...d.players,{id:uid,name}],["pres."+d.players.length]:Date.now()});
+        }else if(d.players[i].name!==name){
+          const pl=d.players.slice();pl[i]={...pl[i],name};tx.update(ref,{players:pl});
+        }
+        return "ok";
+      });
+      if(res==="taken"){code=newCode();continue}
+      break;
     }
-    enter(code,ref);
+    if(res==="none")$("err").textContent="Room not found. Check the code and try again.";
+    else if(res==="full")$("err").textContent="That room is full.";
+    else if(res!=="ok")$("err").textContent="Couldn't create a room, try again.";
+    else enter(code,db.doc("rooms/"+code));
   }catch(e){$("err").textContent="Couldn't join: "+(e.message||e.code||"error")}
-  $("go").disabled=false;
-};
+  busy=false;$("go").disabled=$("mk").disabled=false;
+}
+$("go").onclick=()=>enterRoom(false);
+$("mk").onclick=()=>enterRoom(true);
 
 /* ===== Rock Paper Scissors — decides who starts (turn-based games) ===== */
 const RPS0=()=>({sid:1,picks:{0:"",1:""},reveal:null,first:null,round:0});
@@ -558,9 +664,9 @@ const RPS_ICON={
   s:SV+'<circle cx="22" cy="49" r="7" fill="currentColor" fill-opacity=".14"/><circle cx="42" cy="49" r="7" fill="currentColor" fill-opacity=".14"/><path d="M26 43L44 9M38 43L20 9"/><circle cx="32" cy="31" r="1.8" fill="currentColor"/></svg>',
   lock:SV+'<rect x="15" y="28" width="34" height="25" rx="7" fill="currentColor" fill-opacity=".14"/><path d="M22 28v-6a10 10 0 0 1 20 0v6"/></svg>'
 };
-let RP={sel:"",selSid:null,phase:null,fin:false,handled:null,sawOpen:null,timers:[]};
-let lastD=null;
-function rpsClear(){RP.timers.forEach(clearTimeout);RP={sel:"",selSid:null,phase:null,fin:false,handled:null,sawOpen:null,timers:[]}}
+let RP={sel:"",selSid:null,phase:null,fin:false,handled:null,sawOpen:null,live:false,t0:0,timers:[]};
+let lastD=null,lastSig="";
+function rpsClear(){RP.timers.forEach(clearTimeout);RP={sel:"",selSid:null,phase:null,fin:false,handled:null,sawOpen:null,live:false,t0:0,timers:[]}}
 
 async function rpsPick(ref,idx,ch){
   await db.runTransaction(async tx=>{
@@ -586,18 +692,26 @@ async function rpsNext(n){
     tx.update(ref,{rps:{sid:n+1,picks:{0:"",1:""},reveal:null,first:null,round:r.round||0}});
   })}catch(e){}
 }
+// The reveal animation is driven by elapsed time (not by timers alone), so a tab that was in the background
+// catches up the moment it wakes instead of leaving one player stuck on the RPS screen.
 function rpsSync(r,me){
   const rv=r.reveal,sid=r.sid||1;
-  if(!rv){RP.sawOpen=sid;RP.phase=null;RP.fin=false;return}
-  if(RP.handled===rv.n)return;
-  RP.handled=rv.n;
-  if(RP.sawOpen===rv.n){
-    RP.phase="shake";
-    const later=(ms,fn)=>RP.timers.push(setTimeout(()=>{fn();if(lastD&&cur)paint(lastD,cur.ref)},ms));
-    later(1650,()=>{RP.phase="show";SFX.play(rv.w==="tie"?"reveal":rv.w===me?"win":"lose");if(rv.w===me)burst()});
-    if(rv.w==="tie"){RP.timers.push(setTimeout(()=>{if(rv.by===me)rpsNext(rv.n)},4200))}
-    else later(4400,()=>{RP.fin=true});
-  }else{RP.phase="show";if(rv.w!=="tie")RP.fin=true}
+  if(!rv){RP.sawOpen=sid;RP.phase=null;RP.fin=false;RP.live=false;return}
+  if(RP.handled!==rv.n){
+    RP.handled=rv.n;
+    RP.live=RP.sawOpen===rv.n;
+    if(RP.live){
+      RP.t0=Date.now();
+      const at=(ms,fn)=>RP.timers.push(setTimeout(()=>{fn();if(lastD&&cur)paint(lastD,cur.ref)},ms));
+      at(1650,()=>{SFX.play(rv.w==="tie"?"reveal":rv.w===me?"win":"lose");if(rv.w===me)burst()});
+      if(rv.w==="tie")RP.timers.push(setTimeout(()=>rpsNext(rv.n),rv.by===me?4200:6500)); // either player can restart a tie
+      else at(4400,()=>{});
+    }
+  }
+  if(!RP.live){RP.phase="show";RP.fin=rv.w!=="tie";return}
+  const el=Date.now()-RP.t0;
+  RP.phase=el<1650?"shake":"show";
+  RP.fin=rv.w!=="tie"&&el>=4400;
 }
 function rpsStatus(r,me,N){
   const rv=r.reveal;
@@ -665,50 +779,214 @@ function renderRps(stage,d,r,me,canPlay){
   if(again)again.onclick=()=>{again.disabled=true;rpsNext(rv.n)};
 }
 
+/* ===== Shared game transactions ===== */
+// UL / WC: both players locked in their secrets -> start. Either player can complete it (no dependency on the host's tab).
+async function lockIn(ref,sid,me){
+  await db.runTransaction(async tx=>{
+    const st=(await tx.get(ref)).data().state;
+    if(!st||st.sid!==sid||st.phase!=="pick")return;
+    const lk=st.lk||{},u={["state.lk."+me]:true};
+    if(lk[1-me])u["state.phase"]="play";
+    tx.update(ref,u);
+  });
+}
+// Otobis Complete
+async function ocReady(ref,sid,round,me){
+  await db.runTransaction(async tx=>{
+    const st=(await tx.get(ref)).data().state;
+    if(!st||st.sid!==sid||st.round!==round||st.phase!=="ready")return;
+    const u={["state.rdy."+me]:true};
+    if((st.rdy||{})[1-me])u["state.phase"]="play";
+    tx.update(ref,u);
+  });
+}
+async function ocSubmit(ref,sid,round,who,draft,call){
+  await db.runTransaction(async tx=>{
+    const st=(await tx.get(ref)).data().state;
+    if(!st||st.sid!==sid||st.round!==round)return;
+    const sub=st.sub||{};
+    if(st.phase==="play"){
+      if(!call)return;
+      tx.update(ref,{"state.phase":"scoring","state.by":who,["state.sub."+who]:draft});return;
+    }
+    if(st.phase!=="scoring"||sub[who]!=null)return;
+    const u={["state.sub."+who]:draft};
+    if(sub[1-who]!=null)u["state.phase"]="results";
+    tx.update(ref,u);
+  });
+}
+async function ocAdjust(ref,sid,round,k,v){
+  await db.runTransaction(async tx=>{
+    const st=(await tx.get(ref)).data().state;
+    if(!st||st.sid!==sid||st.round!==round||st.phase!=="results")return;
+    tx.update(ref,{["state.adj."+k]:v});
+  });
+}
+async function ocAdvance(ref,sid,round){
+  await db.runTransaction(async tx=>{
+    const st=(await tx.get(ref)).data().state;
+    if(!st||st.sid!==sid||st.round!==round||st.phase!=="results")return;
+    const P=ocPoints(st),t=[st.scores[0]+P.r0,st.scores[1]+P.r1];
+    const ns=round+1>=st.opts.rounds
+      ?{...st,scores:t,phase:"done",win:t[0]===t[1]?"draw":t[0]>t[1]?0:1,adj:{}}
+      :{...st,scores:t,round:round+1,phase:"ready",rdy:{0:false,1:false},by:null,sub:{0:null,1:null},adj:{}};
+    tx.update(ref,{state:ns});
+  });
+}
+
+/* ===== Presence + connection status ===== */
+const PR={v:undefined,at:0,idx:-1,last:"online"};
+const NET={offSince:0,pendSince:0,flash:"",flashT:null};
+const IDLE_MS=20*60*1000;let lastAct=Date.now(),hbT=null,netT=null;
+["pointerdown","keydown","touchstart"].forEach(ev=>document.addEventListener(ev,()=>{lastAct=Date.now()},{passive:true,capture:true}));
+function trackPres(d){
+  const me=d.players.findIndex(p=>p.id===uid);if(me<0||d.players.length<2)return;
+  const o=1-me,v=(d.pres||{})[o];
+  if(PR.idx!==o||PR.v!==v){PR.idx=o;PR.v=v;PR.at=Date.now()}
+}
+// "online" until their heartbeat has been silent for 30s; -1 means they pressed Leave
+function pstate(i){
+  if(!lastD||lastD.players.length<2)return "online";
+  const me=lastD.players.findIndex(p=>p.id===uid);
+  if(i===me)return "online";
+  if((lastD.pres||{})[i]===-1)return "left";
+  return PR.idx===i&&Date.now()-PR.at>30000?"away":"online";
+}
+function beat(){
+  if(!cur||!lastD)return;
+  if(document.visibilityState!=="visible"||Date.now()-lastAct>IDLE_MS)return;
+  const me=lastD.players.findIndex(p=>p.id===uid);if(me<0)return;
+  cur.ref.update({["pres."+me]:Date.now()}).catch(()=>{});
+}
+function flash(msg){NET.flash=msg;clearTimeout(NET.flashT);NET.flashT=setTimeout(()=>{NET.flash="";paintNet()},5000);paintNet()}
+function paintNet(){
+  const el=$("net");if(!el)return;
+  let m="",bad=false;
+  const offline=navigator.onLine===false||(NET.offSince&&Date.now()-NET.offSince>2500);
+  if(!cur){el.textContent="";return}
+  if(NET.flash){m=NET.flash;bad=true}
+  else if(offline){m="You're offline — reconnecting…";bad=true}
+  else if(NET.pendSince&&Date.now()-NET.pendSince>4000){m="Still sending your last move…";bad=true}
+  else if(lastD&&lastD.players.length>1){
+    const me=lastD.players.findIndex(p=>p.id===uid),o=lastD.players[1-me],st=pstate(1-me);
+    if(st==="left")m=(o&&o.name||"Your partner")+" left the room.";
+    else if(st==="away")m=(o&&o.name||"Your partner")+" seems to be away…";
+  }
+  el.textContent=m;el.className="net"+(bad?" bad":"");
+}
+function updConn(snap){
+  const m=snap.metadata;
+  if(m.fromCache){if(!NET.offSince)NET.offSince=Date.now()}else NET.offSince=0;
+  if(m.hasPendingWrites){if(!NET.pendSince)NET.pendSince=Date.now()}else NET.pendSince=0;
+}
+function tickNet(){
+  if(!cur||!lastD)return;
+  const me=lastD.players.findIndex(p=>p.id===uid),st=lastD.players.length>1?pstate(1-me):"online";
+  if(st!==PR.last){
+    PR.last=st;paintPlayers(lastD);
+    const g=GAMES[lastD.game];if(g&&g.rePres&&g.rePres(lastD.state))paint(lastD,cur.ref);
+  }
+  paintNet();
+}
+window.addEventListener("online",()=>{NET.offSince=0;paintNet();beat()});
+window.addEventListener("offline",paintNet);
+const isArena=(d,g)=>{if(!g.turnBased||d.players.length<2)return false;const r=d.rps||RPS0();return r.first==null||(!!r.reveal&&!RP.fin)};
+const isLive=(d,g)=>!isArena(d,g)&&d.state.turn!==undefined&&d.state.phase!=="pick"&&d.state.phase!=="done"&&d.state.win==null;
+function paintPlayers(d){
+  const g=GAMES[d.game];if(!g)return;
+  const me=d.players.findIndex(p=>p.id===uid),live=isLive(d,g);
+  const dot=i=>{if(i===me||d.players.length<2)return "";const st=pstate(i);return '<span class="pd'+(st==="online"?"":" "+st)+'" title="'+st+'"></span>'};
+  $("players").innerHTML=d.players.map((p,i)=>'<div class="pl'+(live&&d.state.turn===i?" turn":"")+'"><i style="--h:'+(i?250:340)+'">'+esc(Array.from(p.name||"?")[0].toUpperCase())+'</i><b>'+esc(p.name)+(i===me?" (you)":"")+'</b>'+dot(i)+'</div>').join('<span class="vs">vs</span>')+(d.players.length<2?'<span class="vs">vs</span><div class="pl wait"><i style="--h:250">?</i><b>Waiting…</b></div>':"");
+}
+
 function paint(d,ref){
   const g=GAMES[d.game];if(!g)return;
   const code=cur?cur.code:"";
   $("gname").textContent=g.name;
   const myIdx=d.players.findIndex(p=>p.id===uid);
   const names=d.players.map(p=>p.name);
-  const ctx={myIdx,names,db,code,move:st=>ref.update({state:st}).catch(()=>{})};
+  // every state change goes through a compare-and-swap: a stale or double tap can never overwrite a newer state
+  const move=async(st,from)=>{
+    const base=(from&&from.v)||0;
+    try{
+      return await db.runTransaction(async tx=>{
+        const c=(await tx.get(ref)).data();
+        if(((c.state&&c.state.v)||0)!==base||(from&&from.sid&&c.state.sid!==from.sid))return false;
+        tx.update(ref,{state:{...st,v:base+1}});return true;
+      });
+    }catch(e){flash("Couldn't send that — check your connection and try again");throw e}
+  };
+  const ctx={myIdx,names,db,code,ref,move,pstate,
+    lock:sid=>lockIn(ref,sid,myIdx),
+    fail:()=>flash("Couldn't send that — check your connection and try again"),
+    repaint:()=>{if(lastD&&cur)paint(lastD,cur.ref)}};
   const two=d.players.length>=2,tb=!!g.turnBased,me=myIdx<0?0:myIdx;
   const rps=tb?(d.rps||RPS0()):null;
   if(tb&&two)rpsSync(rps,me);
-  const arena=tb&&two&&(rps.first==null||(!!rps.reveal&&!RP.fin));
-  const live=!arena&&d.state.turn!==undefined&&d.state.phase!=="pick"&&d.state.phase!=="done"&&d.state.win==null;
-  $("players").innerHTML=d.players.map((p,i)=>'<div class="pl'+(live&&d.state.turn===i?" turn":"")+'"><i style="--h:'+(i?250:340)+'">'+esc((p.name||"?")[0].toUpperCase())+'</i><b>'+esc(p.name)+(i===myIdx?" (you)":"")+'</b></div>').join('<span class="vs">vs</span>')+(d.players.length<2?'<span class="vs">vs</span><div class="pl wait"><i style="--h:250">?</i><b>Waiting…</b></div>':"");
+  const arena=isArena(d,g);
+  paintPlayers(d);
+  PR.last=two&&myIdx>=0?pstate(1-myIdx):"online";
   if(!arena)fx(d,myIdx);
   $("status").textContent=!two?"Waiting for your partner to join… share the code "+code:arena?rpsStatus(rps,me,names):g.status(d.state,ctx);
-  $("again").style.display=arena?"none":"";
+  const over=!!(g.over&&g.over(d.state));
+  $("again").style.display=(arena||!two)?"none":"";
+  $("again").textContent=over?"New round":"Restart game";
+  paintNet();
   if(!two){$("stage").innerHTML="";$("stage").dataset.k="";return}
   const stage=$("stage");
   if(arena){renderRps(stage,d,rps,me,myIdx>=0);return}
   if((stage.dataset.k||"").indexOf("rps|")===0){stage.dataset.k="";stage.innerHTML=""}
   g.render(stage,d.state,ctx);
-  if(d.state.win!==null&&d.state.win!=="draw"&&d.state.win===myIdx){if(!celebrated){celebrated=true;burst()}}else if(d.state.win===null)celebrated=false;
-  // Rounds alternate: round 1 = RPS winner starts, round 2 = the other player, round 3 = RPS winner again…
-  $("again").onclick=()=>{
-    const ns=g.init(d.state.opts);
-    if(tb&&rps&&rps.first!=null){
-      const r=(rps.round||0)+1;
-      ns.turn=r%2===0?rps.first:1-rps.first;
-      ref.update({state:ns,"rps.round":r}).catch(()=>{});
-    }else ref.update({state:ns}).catch(()=>{});
-  };
+  if(d.state.win!==null&&d.state.win!==undefined&&d.state.win!=="draw"&&d.state.win===myIdx){if(!celebrated){celebrated=true;burst()}}else if(d.state.win==null)celebrated=false;
 }
 
+// Rounds alternate: round 1 = RPS winner starts, round 2 = the other player, round 3 = RPS winner again…
+$("again").onclick=async()=>{
+  if(!cur||!lastD)return;
+  const ref=cur.ref,g0=GAMES[lastD.game],over=!!(g0&&g0.over&&g0.over(lastD.state));
+  if(!over&&!confirm("Restart the game for both of you?"))return;
+  try{
+    await db.runTransaction(async tx=>{
+      const d=(await tx.get(ref)).data(),g=GAMES[d.game];
+      if(!over?false:!(g.over&&g.over(d.state)))return;   // already restarted by the other player -> do nothing
+      const ns=g.init(d.state.opts),u={state:ns};
+      if(g.turnBased&&d.rps&&d.rps.first!=null){const r=(d.rps.round||0)+1;ns.turn=r%2===0?d.rps.first:1-d.rps.first;u["rps.round"]=r}
+      tx.update(ref,u);
+    });
+  }catch(e){flash("Couldn't start a new round — check your connection")}
+};
+
+function stopRoom(){
+  if(unsub){unsub();unsub=null}
+  clearInterval(hbT);clearInterval(netT);hbT=netT=null;
+  cur=null;lastD=null;lastSig="";rpsClear();ocReset();
+  NET.offSince=NET.pendSince=0;NET.flash="";
+}
 function enter(code,ref){
-  cur={code,ref};prevD=null;lastD=null;rpsClear();show(true);$("rcode").textContent="Room "+code;$("bigcode").textContent=code;
-  $("stage").dataset.k="";
-  history.replaceState(null,"","#"+code);
-  unsub=ref.onSnapshot(snap=>{
-    if(!snap.exists)return;
-    lastD=snap.data();paint(lastD,ref);
+  stopRoom();
+  cur={code,ref};prevD=null;PR.idx=-1;PR.v=undefined;PR.last="online";
+  show(true);$("rcode").textContent="Room "+code;$("bigcode").textContent=code;
+  $("stage").dataset.k="";$("stage").innerHTML="";$("net").textContent="";
+  history.replaceState(null,"","#"+code);store.set("arcade-room",code);
+  let first=true;
+  unsub=ref.onSnapshot({includeMetadataChanges:true},snap=>{
+    if(!cur||cur.ref!==ref)return;
+    updConn(snap);
+    if(!snap.exists){if(!snap.metadata.fromCache){stopRoom();store.set("arcade-room","");history.replaceState(null,"","#");show(false);$("err").textContent="That room no longer exists."}return}
+    const d=snap.data();lastD=d;
+    trackPres(d);
+    if(first){first=false;beat()}
+    const sig=JSON.stringify([d.game,d.players,d.state,d.rps]);
+    if(sig!==lastSig){lastSig=sig;paint(d,ref)}else tickNet();   // heartbeat / metadata-only change: don't touch the board
   },e=>{$("status").textContent="Connection problem: "+(e.message||e.code)});
+  hbT=setInterval(beat,10000);netT=setInterval(tickNet,1500);
 }
 
-$("leave").onclick=()=>{if(unsub)unsub();unsub=null;cur=null;lastD=null;rpsClear();history.replaceState(null,"","#");show(false)};
+$("leave").onclick=()=>{
+  const ref=cur&&cur.ref,me=lastD?lastD.players.findIndex(p=>p.id===uid):-1;
+  if(ref&&me>=0)ref.update({["pres."+me]:-1}).catch(()=>{});
+  stopRoom();store.set("arcade-room","");history.replaceState(null,"","#");show(false);
+};
 $("copy").onclick=async()=>{
   const url=location.href.split("#")[0]+"#"+(cur?cur.code:"");
   const done=t=>{$("copy").textContent=t;setTimeout(()=>$("copy").textContent="Copy invite link",1800)};
@@ -742,9 +1020,6 @@ function needName(){if(!$("name").value.trim()){$("err").textContent="Tell me yo
 $("mk-open").onclick=()=>{if(needName())view("v-create")};
 $("jn-open").onclick=()=>{if(needName())view("v-join")};
 document.querySelectorAll("[data-back]").forEach(b=>b.onclick=()=>view("v-home"));
-$("mk").onclick=()=>{mode="create";$("go").onclick()};
-$("code").addEventListener("input",()=>{mode="join"});
-$("jn-open").addEventListener("click",()=>{mode="join"});
 if(hashCode&&$("name").value.trim())view("v-join");
 const UL={timer:null};
 const WN=9,WC={timer:null,sid:null,w:null};
@@ -793,6 +1068,18 @@ function unmuteIOS(){
 const startAudio=()=>{unmuteIOS();SFX.unlock()};
 ["click","touchend"].forEach(ev=>document.addEventListener(ev,startAudio,{passive:true}));
 document.addEventListener("visibilitychange",()=>{const a=SFX.ctx();if(!a)return;if(document.hidden)a.suspend();else if(SFX.on)a.resume()});
+document.addEventListener("visibilitychange",()=>{if(!document.hidden){beat();if(cur&&lastD&&RP.live)paint(lastD,cur.ref);paintNet()}});
+// Reload / reopen the app: slide straight back into the room instead of leaving the partner alone in it
+(async function boot(){
+  if(!db||!uid)return;
+  const code=hashCode||store.get("arcade-room")||"";
+  if(!code)return;
+  try{
+    const ref=db.doc("rooms/"+code),snap=await ref.get();
+    if(snap.exists&&(snap.data().players||[]).some(p=>p.id===uid))enter(code,ref);
+    else if(!hashCode)store.set("arcade-room","");
+  }catch(e){}
+})();
 </script>
 </body>
 </html>
