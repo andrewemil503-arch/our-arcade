@@ -646,8 +646,8 @@ const GAMES={
   hm:{
     name:"Hangman",turnBased:true,emoji:"🪢",desc:"Guess the secret word — together, or race each other",
     over:s=>s.phase==="done",
-    init(o){const vs=!!(o&&o.hm==="vs");
-      return{opts:{mode:vs?"vs":"co"},sid:Math.random().toString(36).slice(2,8),phase:"play",turn:0,word:HM_WORDS[Math.floor(Math.random()*HM_WORDS.length)],g:[],gs:[[],[]],out:[false,false],last:null,win:null}},
+    init(o){const vs=!!(o&&(o.hm==="vs"||o.mode==="vs"));
+      return{opts:{mode:vs?"vs":"co"},sid:Math.random().toString(36).slice(2,8),phase:"play",turn:0,word:HM_WORDS[Math.floor(Math.random()*HM_WORDS.length)],g:[],gs:{0:[],1:[]},out:[false,false],last:null,win:null}},
     render(stage,s,ctx){
       const me=ctx.myIdx,other=1-me,N=ctx.names,w=s.word,done=s.phase==="done",MAX=6,vs=!!(s.opts&&s.opts.mode==="vs");
       // co-op: one shared set of letters. versus: each player has their own set; you only see counts for your opponent
@@ -683,7 +683,7 @@ const GAMES={
           let ns;
           if(vs){
             const ng=[...g,c],nb=ng.filter(x=>!w.includes(x)).length,won=w.split("").every(x=>ng.includes(x)),lost=nb>=MAX;
-            const gs=[s.gs[0].slice(),s.gs[1].slice()];gs[me]=ng;
+            const gs={0:(s.gs[0]||[]).slice(),1:(s.gs[1]||[]).slice()};gs[me]=ng;
             const out=s.out.slice();if(lost)out[me]=true;
             let win=null,phase="play",turn=out[other]?me:other;
             if(won){win=me;phase="done"}
