@@ -239,6 +239,7 @@ main{width:100%;max-width:480px;margin:0 auto;padding-left:16px;padding-right:16
           <label>Letters</label><div class="seg" id="seg-lang"></div></div>
           <div id="o-ft"><label>Word length</label><div class="seg" id="seg-len"></div></div>
           <div id="o-wc"><label>Words in the chain</label><div class="seg" id="seg-words"></div></div>
+          <div id="o-hm"><label>Mode</label><div class="seg" id="seg-hm"></div></div>
         </div>
         <button id="mk" style="width:100%;margin-top:16px">Create room</button>
         <button class="ghost" data-back style="width:100%;margin-top:8px">← Back</button>
@@ -643,27 +644,57 @@ const GAMES={
     }
   },
   hm:{
-    name:"Hangman",turnBased:true,emoji:"🪢",desc:"Guess the secret word together, one letter each turn",
+    name:"Hangman",turnBased:true,emoji:"🪢",desc:"Guess the secret word — together, or race each other",
     over:s=>s.phase==="done",
-    init(){return{sid:Math.random().toString(36).slice(2,8),phase:"play",turn:0,word:HM_WORDS[Math.floor(Math.random()*HM_WORDS.length)],g:[],last:null,win:null}},
+    init(o){const vs=!!(o&&o.hm==="vs");
+      return{opts:{mode:vs?"vs":"co"},sid:Math.random().toString(36).slice(2,8),phase:"play",turn:0,word:HM_WORDS[Math.floor(Math.random()*HM_WORDS.length)],g:[],gs:[[],[]],out:[false,false],last:null,win:null}},
     render(stage,s,ctx){
-      const me=ctx.myIdx,other=1-me,w=s.word,g=s.g,done=s.phase==="done",bad=g.filter(c=>!w.includes(c)).length,MAX=6;
+      const me=ctx.myIdx,other=1-me,N=ctx.names,w=s.word,done=s.phase==="done",MAX=6,vs=!!(s.opts&&s.opts.mode==="vs");
+      // co-op: one shared set of letters. versus: each player has their own set; you only see counts for your opponent
+      const g=vs?(s.gs&&s.gs[me])||[]:s.g,bad=g.filter(c=>!w.includes(c)).length;
       const parts=['<circle cx="100" cy="52" r="14"/>','<path d="M100 66V108"/>','<path d="M100 76L82 94"/>','<path d="M100 76L118 94"/>','<path d="M100 108L84 134"/>','<path d="M100 108L116 134"/>'];
       const svg='<svg class="hm-svg" viewBox="0 0 160 160"><path class="p" d="M20 150H110M45 150V15H100V38"/>'+parts.slice(0,bad).join("")+'</svg>';
       const word='<div class="hm-word">'+w.split("").map(c=>g.includes(c)?'<b>'+esc(c)+'</b>':done?'<b class="miss">'+esc(c)+'</b>':'<b></b>').join("")+'</div>';
-      const info='<p class="sub" style="text-align:center;margin:0">Mistakes: <b>'+bad+' / '+MAX+'</b>'+(s.last?' · '+esc(ctx.names[s.last.p]||"")+' tried <b>'+esc(s.last.c.toUpperCase())+'</b>':'')+'</p>';
+      let info,opp="";
+      if(vs){
+        const oc=(s.gs&&s.gs[other])||[],right=oc.filter(c=>w.includes(c)).length,wrong=oc.length-right,on=N[other]||"Your partner";
+        const pips=Array.from({length:MAX},(_,i)=>'<span style="display:inline-block;width:9px;height:9px;border-radius:50%;margin:0 2px;background:'+(i<wrong?'var(--pri)':'transparent')+';border:2px solid var(--pri)"></span>').join("");
+        opp='<div style="margin:14px auto 0;padding:10px 12px;border-radius:14px;border:1px solid var(--mute);text-align:center;max-width:320px"><b>'+esc(on)+'</b><div class="sub" style="margin:4px 0">'+right+' right · '+wrong+' wrong'+(s.out&&s.out[other]?' · out of tries':'')+'</div><div>'+pips+'</div>'
+          +(s.last&&s.last.p===other?'<div class="sub" style="font-size:12px;margin-top:4px">last guess was '+(s.last.ok?'right':'wrong')+'</div>':'')+'</div>';
+        info='<p class="sub" style="text-align:center;margin:0">Your mistakes: <b>'+bad+' / '+MAX+'</b></p>';
+      }else{
+        info='<p class="sub" style="text-align:center;margin:0">Mistakes: <b>'+bad+' / '+MAX+'</b>'+(s.last?' · '+esc(N[s.last.p]||"")+' tried <b>'+esc(s.last.c.toUpperCase())+'</b>':'')+'</p>';
+      }
       if(stage._hmk){document.removeEventListener("keydown",stage._hmk);stage._hmk=null}
       if(done){
-        stage.innerHTML=svg+word+'<div class="oc-letter" style="font-size:30px;text-align:center">'+(s.win==="team"?"You saved them together! ":"Out of tries — the word was “"+esc(w)+"”")+'</div>';
+        let msg;
+        if(vs)msg=s.win===me?"You found it first! ":s.win===other?esc(N[other]||"Your partner")+" found it first!":"Nobody got it — the word was “"+esc(w)+"”";
+        else msg=s.win==="team"?"You saved them together! ":"Out of tries — the word was “"+esc(w)+"”";
+        stage.innerHTML=svg+word+'<div class="oc-letter" style="font-size:30px;text-align:center">'+msg+'</div>'+opp;
         return;
       }
-      const mine=s.turn===me;
-      stage.innerHTML=svg+word+info+'<div class="hm-kb">'+"abcdefghijklmnopqrstuvwxyz".split("").map(c=>'<button class="g'+(g.includes(c)?(w.includes(c)?" hit":" no"):"")+'" data-c="'+c+'"'+(g.includes(c)||!mine?" disabled":"")+'>'+c+'</button>').join("")+'</div>'+(mine?'':'<p class="status">Waiting for '+esc(ctx.names[s.turn]||"your partner")+'…</p>');
+      const imOut=vs&&s.out&&s.out[me],mine=s.turn===me&&!imOut;
+      const wait=mine?'':'<p class="status">'+(imOut?'You\'re out of tries — waiting for '+esc(N[other]||"your partner")+' to finish…':'Waiting for '+esc(N[s.turn]||"your partner")+'…')+'</p>';
+      stage.innerHTML=svg+word+info+'<div class="hm-kb">'+"abcdefghijklmnopqrstuvwxyz".split("").map(c=>'<button class="g'+(g.includes(c)?(w.includes(c)?" hit":" no"):"")+'" data-c="'+c+'"'+(g.includes(c)||!mine?" disabled":"")+'>'+c+'</button>').join("")+'</div>'+wait+opp;
       stage.querySelectorAll(".hm-kb button").forEach(b=>b.onclick=async()=>{
         const c=b.dataset.c;stage.querySelectorAll(".hm-kb button").forEach(x=>x.disabled=true);
-        const ng=[...g,c],nb=ng.filter(x=>!w.includes(x)).length,won=w.split("").every(x=>ng.includes(x)),lost=nb>=MAX;
         const re=()=>stage.querySelectorAll(".hm-kb button:not(.hit):not(.no)").forEach(x=>x.disabled=false);
-        try{const ok=await ctx.move({...s,g:ng,last:{p:me,c},turn:other,win:won?"team":lost?"lose":null,phase:won||lost?"done":"play"},s);if(ok===false)re()}catch(e){re()}
+        try{
+          let ns;
+          if(vs){
+            const ng=[...g,c],nb=ng.filter(x=>!w.includes(x)).length,won=w.split("").every(x=>ng.includes(x)),lost=nb>=MAX;
+            const gs=[s.gs[0].slice(),s.gs[1].slice()];gs[me]=ng;
+            const out=s.out.slice();if(lost)out[me]=true;
+            let win=null,phase="play",turn=out[other]?me:other;
+            if(won){win=me;phase="done"}
+            else if(lost&&out[other]){win="lose";phase="done"}
+            ns={...s,gs,out,last:{p:me,ok:w.includes(c)},turn,win,phase};
+          }else{
+            const ng=[...g,c],nb=ng.filter(x=>!w.includes(x)).length,won=w.split("").every(x=>ng.includes(x)),lost=nb>=MAX;
+            ns={...s,g:ng,last:{p:me,c},turn:other,win:won?"team":lost?"lose":null,phase:won||lost?"done":"play"};
+          }
+          const ok=await ctx.move(ns,s);if(ok===false)re();
+        }catch(e){re()}
       });
       if(mine){stage._hmk&&document.removeEventListener("keydown",stage._hmk);
         stage._hmk=e=>{if(e.ctrlKey||e.metaKey||e.altKey||!/^[a-z]$/i.test(e.key)||/INPUT|TEXTAREA/.test((document.activeElement||{}).tagName))return;
@@ -672,7 +703,12 @@ const GAMES={
       else if(stage._hmk){document.removeEventListener("keydown",stage._hmk);stage._hmk=null}
     },
     status(s,ctx){
-      if(s.phase==="done")return s.win==="team"?"You did it together! ":"The word got away…";
+      const vs=!!(s.opts&&s.opts.mode==="vs");
+      if(s.phase==="done"){
+        if(vs)return s.win===ctx.myIdx?"You found it first! ":s.win==="lose"?"The word got away…":(ctx.names[s.win]||"Your partner")+" found it first!";
+        return s.win==="team"?"You did it together! ":"The word got away…";
+      }
+      if(vs&&s.out&&s.out[ctx.myIdx])return "You're out of tries — waiting for "+(ctx.names[1-ctx.myIdx]||"partner")+"…";
       return s.turn===ctx.myIdx?"Your turn — pick a letter":"Waiting for "+(ctx.names[s.turn]||"partner")+"…";
     }
   },
@@ -1231,13 +1267,14 @@ const UL={timer:null};
 const WN=9,WC={timer:null,sid:null,w:null};
 const chnDoc=(ctx,s,i)=>ctx.db.doc("rooms/"+ctx.code+"/chn/"+s.sid+"_"+i);
 const ulDoc=(ctx,s,i)=>ctx.db.doc("rooms/"+ctx.code+"/sec/"+s.sid+"_"+i);
-let opts={rounds:3,lang:"en",words:9,len:4};
+let opts={rounds:3,lang:"en",words:9,len:4,hm:"co"};
 function seg(id,items,key){const c=$(id);c.innerHTML="";items.forEach(([v,t])=>{const b=document.createElement("button");b.className="g"+(opts[key]===v?" sel":"");b.textContent=t;b.onclick=()=>{opts[key]=v;[...c.children].forEach(x=>x.classList.remove("sel"));b.classList.add("sel")};c.appendChild(b)})}
 seg("seg-rounds",[[1,"1 round"],[3,"3 rounds"],[5,"5 rounds"]],"rounds");
 seg("seg-lang",[["en","English A–Z"],["ar","العربية أ–ي"]],"lang");
 seg("seg-len",[[3,"3 letters"],[4,"4 letters"],[5,"5 letters"],[0,"Surprise me"]],"len");
 seg("seg-words",[[5,"5"],[6,"6"],[7,"7"],[8,"8"],[9,"9"]],"words");
-function updOpts(){$("opts").classList.toggle("hide",selGame!=="oc"&&selGame!=="wc"&&selGame!=="ft");$("o-ft").classList.toggle("hide",selGame!=="ft");$("o-oc").classList.toggle("hide",selGame!=="oc");$("o-wc").classList.toggle("hide",selGame!=="wc")}
+seg("seg-hm",[["co","Together"],["vs","Head to head"]],"hm");
+function updOpts(){$("opts").classList.toggle("hide",selGame!=="oc"&&selGame!=="wc"&&selGame!=="ft"&&selGame!=="hm");$("o-hm").classList.toggle("hide",selGame!=="hm");$("o-ft").classList.toggle("hide",selGame!=="ft");$("o-oc").classList.toggle("hide",selGame!=="oc");$("o-wc").classList.toggle("hide",selGame!=="wc")}
 updOpts();
 let prevD=null;
 const SFX=(()=>{let c=null,on=store.get("arcade-mute")!=="1";
